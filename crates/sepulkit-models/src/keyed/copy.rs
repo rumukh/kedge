@@ -2,7 +2,7 @@
 //! and its prices for Claude are the same ones.
 
 use std::{
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -10,7 +10,6 @@ use std::{
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use tokio::{sync::Mutex, task::spawn_blocking};
 
 use super::{
@@ -99,13 +98,11 @@ impl PriceList {
     }
 }
 
+/// If two do this in the same moment, nobody can read it, and the next one asks again.
 fn write(file: &Path, copy: &Copy) -> io::Result<()> {
-    let folder = file.parent().ok_or(io::ErrorKind::NotFound)?;
-    let mut new = NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(&mut new, copy)?;
-    new.flush()?;
-    new.persist(file)?;
-    Ok(())
+    let new = file.with_extension("new");
+    fs::write(&new, serde_json::to_vec(copy)?)?;
+    fs::rename(new, file)
 }
 
 fn now() -> u64 {

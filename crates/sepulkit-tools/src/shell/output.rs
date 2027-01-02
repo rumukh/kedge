@@ -13,6 +13,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::hidden::{Hidden, HiddenStream};
+
 /// How many bytes the model gets from the beginning, and the same number from the end.
 ///
 /// These are bytes and not characters, because that's closer to the number of tokens.
@@ -39,6 +41,8 @@ const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 const LIVE_AMOUNT: usize = 32 * 1024;
 
 pub struct Output {
+    /// Everything goes through this first, so there's no key of the user in any of the others.
+    hidden: HiddenStream,
     cleaner: Cleaner,
     excerpt: Excerpt,
     file: Saved,
@@ -81,8 +85,9 @@ impl Collected {
 }
 
 impl Output {
-    pub fn new(file: PathBuf, show: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+    pub fn new(file: PathBuf, show: Arc<dyn Fn(&str) + Send + Sync>, hidden: &Hidden) -> Self {
         Self {
+            hidden: HiddenStream::new(hidden.clone()),
             cleaner: Cleaner::default(),
             excerpt: Excerpt::default(),
             file: Saved::new(file, LARGEST_FILE),
@@ -94,7 +99,8 @@ impl Output {
         }
     }
 
-    pub fn pack(&self) -> Packed {
+    pub fn pack(&mut self) -> Packed {
+        self.show_rest();
         Packed {
             cleaner: self.cleaner.clone(),
             excerpt: self.excerpt.clone(),
@@ -104,9 +110,10 @@ impl Output {
         }
     }
 
-    pub fn unpack(packed: Packed) -> Self {
+    pub fn unpack(packed: Packed, hidden: &Hidden) -> Self {
         let now = Instant::now();
         Self {
+            hidden: HiddenStream::new(hidden.clone()),
             cleaner: packed.cleaner,
             excerpt: packed.excerpt,
             file: Saved::unpack(packed.file),
@@ -123,6 +130,20 @@ impl Output {
             return;
         }
         self.last = Instant::now();
+        let bytes = self.hidden.push(bytes);
+        self.take(&bytes);
+    }
+
+    /// What looks like the beginning of a key isn't one if nothing comes after it.
+    fn show_rest(&mut self) {
+        let rest = self.hidden.end();
+        self.take(&rest);
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         self.file.write(bytes);
         let start = self.unseen.len();
         self.cleaner.push(bytes, &mut self.unseen);
@@ -152,6 +173,11 @@ impl Output {
             self.unseen.clear();
             self.shown = Some(Instant::now());
         }
+    }
+
+    /// Whether there's a key of the user in this text.
+    pub fn hides(&self, text: &str) -> bool {
+        self.hidden.hides(text)
     }
 
     /// How long the command has been silent.
@@ -187,6 +213,7 @@ impl Output {
     }
 
     pub fn finish(&mut self) -> Collected {
+        self.show_rest();
         self.collect(Excerpt::default())
     }
 
@@ -753,7 +780,7 @@ mod tests {
         let new = || {
             let shown = Arc::clone(&shown);
             let show = move |text: &str| shown.lock().unwrap().push_str(text);
-            Output::new(path.clone(), Arc::new(show))
+            Output::new(path.clone(), Arc::new(show), &Hidden::default())
         };
 
         let mut output = new();
@@ -789,7 +816,7 @@ mod tests {
     fn what_comes_later_is_told_apart() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("out.txt");
-        let new = || Output::new(path.clone(), Arc::new(|_| {}));
+        let new = || Output::new(path.clone(), Arc::new(|_| {}), &Hidden::default());
 
         // Somebody may look for the file before there's anything in it.
         let mut output = new();
@@ -854,13 +881,14 @@ mod tests {
         let whole = [early, later].concat();
         let mut expected = None;
         for at in 0..whole.len() {
-            let mut output = Output::new(path.clone(), Arc::new(|_| {}));
+            let mut output = Output::new(path.clone(), Arc::new(|_| {}), &Hidden::default());
             output.push(b"first\n");
             assert_eq!(output.so_far().text, "first\n");
             output.push(&whole[..at]);
             output.show();
             let packed = serde_json::to_vec(&output.pack()).unwrap();
-            let mut output = Output::unpack(serde_json::from_slice(&packed).unwrap());
+            let mut output =
+                Output::unpack(serde_json::from_slice(&packed).unwrap(), &Hidden::default());
             output.push(&whole[at..]);
             let latest = output.latest(RECENT);
             let end = (output.finish().text, latest);
@@ -906,7 +934,7 @@ mod tests {
         // This looks like one: a file is where the folder should be.
         fs::write(folder.path().join("a"), "").unwrap();
         let path = folder.path().join("a").join("out.txt");
-        let mut output = Output::new(path, Arc::new(|_| {}));
+        let mut output = Output::new(path, Arc::new(|_| {}), &Hidden::default());
         output.push(b"first\n");
         let so_far = output.so_far();
         assert_eq!((so_far.text.as_str(), so_far.file), ("first\n", None));

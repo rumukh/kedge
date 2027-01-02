@@ -42,6 +42,7 @@ mod history;
 mod host;
 mod hub;
 mod imports;
+mod keys;
 mod log;
 mod models;
 mod names;
@@ -74,7 +75,8 @@ use sepulkit_instructions::UserFolders;
 use sepulkit_tools::{Access, Commands, Ongoing};
 
 pub use self::{
-    program::main,
+    keys::{Offer, Open},
+    program::{main, offers},
     sign_in::{Account, SignedIn, User},
     sources::Source,
     start::{main_with, main_with_check},
@@ -87,6 +89,8 @@ pub struct Parts {
     pub models: Arc<dyn ModelProvider>,
     /// Where else models come from.
     pub sources: Vec<Source>,
+    /// Whose models the user can have with a key.
+    pub offers: Vec<Offer>,
     /// The user's account at GitHub.
     pub account: Arc<dyn Account>,
     pub search: Arc<dyn Search>,

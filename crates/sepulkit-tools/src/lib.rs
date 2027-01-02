@@ -21,6 +21,7 @@ pub mod checks;
 pub mod diff;
 mod edit;
 mod files;
+mod hidden;
 mod image;
 mod irreversible;
 mod keeping;
@@ -41,6 +42,7 @@ pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
 pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
+pub use hidden::Hidden;
 use keeping::Keeping;
 pub use process::{Server, Thing, ThingRef};
 use read::Read;
@@ -67,30 +69,37 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
-        Self::with_programs(own_settings, &[], None)
+        Self::with_programs(own_settings, &[], None, Hidden::default())
     }
 
     /// The same, but commands also find the programs in these folders. They come last in `PATH`, so
     /// they're only for computers that don't have them. If one isn't there, everything else works.
     ///
-    /// `saved` is the folder for what agents throw away. Without one, nothing of it is saved.
+    /// `saved` is the folder for what agents throw away. Without one, nothing of it is saved. Nobody gets to see what's
+    /// `hidden`, whatever a command prints.
     pub fn with_programs(
         own_settings: Vec<PathBuf>,
         folders: &[PathBuf],
         saved: Option<PathBuf>,
+        hidden: Hidden,
     ) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
         let own_programs = OwnPrograms::new(folders);
         let keeping = Arc::new(saved.map(Keeping::new).unwrap_or_default());
-        let shell = Shell::new(own_programs.clone(), own_settings.clone(), keeping.clone())?;
+        let shell = Shell::new(
+            own_programs.clone(),
+            own_settings.clone(),
+            keeping.clone(),
+            hidden.clone(),
+        )?;
         let shell = Arc::new(shell);
         let journal = Arc::<Journal>::default();
         let edit = Edit::new(own_settings.clone(), keeping.clone(), journal.clone());
         let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
-            Arc::new(Read::new()),
+            Arc::new(Read::new(own_settings.clone())),
             Arc::new(edit),
-            Arc::new(Write::new(own_settings.clone(), keeping.clone())),
+            Arc::new(Write::new(own_settings.clone(), keeping.clone()).keeping_keys(hidden)),
         ];
         Ok(Self {
             shell,
@@ -120,6 +129,12 @@ impl Tools {
     /// a tool has to wait for it.
     pub fn protect(&self, own_settings: Vec<PathBuf>) {
         self.own_settings.replace(own_settings);
+    }
+
+    /// From now on, an agent may only read these files with approval, because keys and passwords of the user are in
+    /// there. They should also be among the own settings.
+    pub fn guard_keys(&self, files: Vec<PathBuf>) {
+        self.own_settings.set_keys(files);
     }
 
     /// For the code of extensions. The same own settings and programs count for it.

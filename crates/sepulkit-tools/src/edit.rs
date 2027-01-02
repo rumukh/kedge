@@ -22,10 +22,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    arguments, blocking, call_check,
+    Hidden, arguments, blocking, call_check,
     diff::Diff,
     failure,
     files::{self, Contents, Journal, Target, Trouble},
+    hidden::INSTEAD,
     irreversible::{Found, Language, Situation, Start, may_change, project, takes_file},
     is_unclear,
     keeping::{Keeping, News, Taking},
@@ -46,6 +47,7 @@ pub struct Write {
     spec: ToolSpec,
     own_settings: Arc<CurrentSettings>,
     keeping: Arc<Keeping>,
+    hidden: Hidden,
 }
 
 #[derive(Deserialize)]
@@ -163,7 +165,13 @@ impl Write {
             },
             own_settings,
             keeping,
+            hidden: Hidden::default(),
         }
+    }
+
+    /// An agent doesn't see these keys in a file, so it can't replace that file without losing them.
+    pub fn keeping_keys(self, hidden: Hidden) -> Self {
+        Self { hidden, ..self }
     }
 }
 
@@ -241,7 +249,7 @@ impl Tool for Write {
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
         let cancel = context.cancel.clone();
-        let keeping = self.keeping.clone();
+        let (keeping, hidden) = (self.keeping.clone(), self.hidden.clone());
         blocking(&cancel, move |permit| {
             let WriteArguments { path, content } = arguments(&arguments_)?;
             let targets = [find(&path, &context)?];
@@ -274,6 +282,16 @@ impl Tool for Write {
                 let before = Some(hash(&old));
                 let encoding = Encoding::of(&old);
                 let old = encoding.decode(old);
+                if content.contains(INSTEAD) && old.as_ref().is_some_and(|old| hidden.is_in(old)) {
+                    return Err(Trouble {
+                        text: format!(
+                            "{name} has a key of the user where `content` says \"{INSTEAD}\", and it would be \
+                             lost. Change the other parts with `edit`."
+                        ),
+                        failed: vec![0],
+                        ..Trouble::default()
+                    });
+                }
                 let new = match &old {
                     Some(old) if !old.is_empty() => {
                         text::with_line_end(&content, text::line_end(old))
@@ -1297,6 +1315,12 @@ fn explain_no_match(text: &[u8], old: &str) -> String {
     const LONGEST: usize = 2000;
 
     let text = String::from_utf8_lossy(text);
+    if old.contains(INSTEAD) && !text.contains(INSTEAD) {
+        return format!(
+            "`old_text` isn't in {{file}}. Where it says \"{INSTEAD}\", the file has a key of the user. \
+             Leave that part out."
+        );
+    }
     let lines: Vec<&str> = text.lines().collect();
     let mut wanted: Vec<&str> = old.lines().map(str::trim).collect();
     // Empty lines at the ends would match nearly everywhere.
@@ -1858,7 +1882,7 @@ mod tests {
         let tools: [(&dyn Tool, Value); 3] = [
             (&write, json!({ "path": "a.txt", "content": "one" })),
             (&edit, edits.clone()),
-            (&Read::new(), json!({ "path": "a.txt" })),
+            (&Read::new(Arc::default()), json!({ "path": "a.txt" })),
         ];
         for (tool, arguments) in tools {
             let outcome = session.call(tool, arguments).await;
@@ -1924,6 +1948,45 @@ mod tests {
             text(&outcome),
             format!("Replaced {name}. It still has 1 line.")
         );
+    }
+
+    /// An agent only sees what stands for a key, and some write back whatever they have seen.
+    #[tokio::test]
+    async fn nobody_replaces_a_key_with_what_stands_for_it() {
+        let key = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWzCk3MvHy6DlUg";
+        let hidden = Hidden::default();
+        hidden.add(key);
+        let mut session = Session::new();
+        let file = session.folder().join(".env");
+        let old = format!("KEY={key}\r\nPORT=1\r\n");
+        fs::write(&file, &old).unwrap();
+        let write = Write::new(Arc::default(), Arc::default()).keeping_keys(hidden);
+        let seen = format!("KEY={INSTEAD}\nPORT=2\n");
+        let arguments = json!({ "path": ".env", "content": seen });
+        let outcome = session.call(&write, arguments.clone()).await;
+        let expected = format!(
+            ".env has a key of the user where `content` says \"{INSTEAD}\", and it would be lost. \
+             Change the other parts with `edit`."
+        );
+        assert_eq!(text(&outcome), expected);
+        assert!(outcome.is_error);
+        let change =
+            |old: &str, new: &str| json!({ "path": ".env", "old_text": old, "new_text": new });
+        let outcome = session
+            .call(&tool(), change(&format!("{INSTEAD}\nPORT=1"), ""))
+            .await;
+        let expected = format!(
+            "`old_text` isn't in .env. Where it says \"{INSTEAD}\", the file has a key of the user. \
+             Leave that part out."
+        );
+        assert_eq!(text(&outcome), expected);
+        assert_eq!(fs::read_to_string(&file).unwrap(), old);
+        let outcome = session.call(&tool(), change("PORT=1", "PORT=2")).await;
+        assert!(!outcome.is_error, "{}", text(&outcome));
+        // Where there's no key, this is a text like any other.
+        fs::write(&file, "KEY=\n").unwrap();
+        let outcome = session.call(&write, arguments).await;
+        assert!(!outcome.is_error, "{}", text(&outcome));
     }
 
     #[tokio::test]

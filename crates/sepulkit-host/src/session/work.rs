@@ -22,7 +22,7 @@ use sepulkit_core::{
     tool::{FindInstructions, ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_extensions as extensions;
-use sepulkit_tools::Ongoing;
+use sepulkit_tools::{Hidden, Ongoing};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -316,13 +316,13 @@ pub fn run(
         cancel: cancel.clone(),
         detach: detach.clone(),
         live_output: {
-            let output = output.clone();
-            Arc::new(move |text: &str| output.add(text))
+            let (output, hidden) = (output.clone(), host.hidden.clone());
+            Arc::new(move |text: &str| output.add(&hidden.hide(text)))
         },
         instructions,
     };
     let tool = host.tools.get(&work.tool);
-    let ongoing = host.ongoing.clone();
+    let (ongoing, hidden) = (host.ongoing.clone(), host.hidden.clone());
     host.work.spawn(async move {
         tracing::debug!(%call, tool = work.tool, "a call starts");
         let start = Instant::now();
@@ -342,12 +342,14 @@ pub fn run(
             }
         };
         let outcome = AssertUnwindSafe(run).catch_unwind().await;
-        let outcome = outcome.unwrap_or_else(|panic| {
+        let mut outcome = outcome.unwrap_or_else(|panic| {
             let problem = words(&*panic);
             failed(format!(
                 "The tool crashed while it ran, so it may have done only a part: {problem}"
             ))
         });
+        // Before anything of it is saved, shown or sent.
+        hidden.hide_in_outcome(&mut outcome);
         if outcome.is_error {
             be_silent_if_ending();
         }
@@ -358,7 +360,7 @@ pub fn run(
         }
         reports.send(Job::Report(Input::Ran { call, outcome }));
         if goes_on {
-            report_end(ongoing, call, reports, watcher).await;
+            report_end((ongoing, hidden), call, reports, watcher).await;
         }
     });
     Running {
@@ -372,12 +374,18 @@ pub fn run(
 
 /// Waits for the end of what this call has left in the background.
 pub fn follow(host: &Host, call: ExecutionId, reports: Inbox, watcher: Watcher) {
-    host.work
-        .spawn(report_end(host.ongoing.clone(), call, reports, watcher));
+    let from = (host.ongoing.clone(), host.hidden.clone());
+    host.work.spawn(report_end(from, call, reports, watcher));
 }
 
-async fn report_end(ongoing: Ongoing, call: ExecutionId, reports: Inbox, watcher: Watcher) {
-    let outcome = ongoing.end_of(call).await;
+async fn report_end(
+    (ongoing, hidden): (Ongoing, Hidden),
+    call: ExecutionId,
+    reports: Inbox,
+    watcher: Watcher,
+) {
+    let mut outcome = ongoing.end_of(call).await;
+    outcome.iter_mut().for_each(|it| hidden.hide_in_outcome(it));
     // Otherwise, it may go on somewhere else.
     if let Some(outcome) = &outcome {
         watcher.background_ended(call, outcome);

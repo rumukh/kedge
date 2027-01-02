@@ -20,6 +20,7 @@
 //! - [`pass`]: gives another process what's open in this one.
 //! - [`remote`]: hosts on other devices.
 //! - [`save`]: small files that several programs change.
+//! - [`sources`]: models from somebody else than GitHub Copilot.
 //! - [`text`]: text that comes from somewhere else.
 //! - [`versions`]: what a host says about its version, and how it changes to another one.
 //! - [`web`]: a search, and pages as text.
@@ -48,6 +49,7 @@ pub mod pipe;
 pub mod place;
 pub mod remote;
 pub mod save;
+pub mod sources;
 pub mod text;
 pub mod versions;
 pub mod web;

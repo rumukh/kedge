@@ -8,10 +8,7 @@
 //! Sepulkit never goes from one source to another by itself. That's another company with another price, and it
 //! gets to read the whole conversation. So that's always up to the user.
 
-use std::{
-    iter,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -19,7 +16,10 @@ use sepulkit_core::model::{
     MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
 };
 use sepulkit_link::extension::ModelSource;
-use tokio::sync::Notify;
+use tokio::sync::{self, Notify};
+use tokio_util::sync::CancellationToken;
+
+use crate::settings::Memory;
 
 /// What the ID of a model says about where it's from. Copilot's don't say anything.
 pub fn origin(model: &str) -> Option<&str> {
@@ -32,9 +32,13 @@ pub struct Source {
     pub id: Option<String>,
     /// For people.
     pub name: String,
+    /// The page for its keys, if the user has one.
+    pub keys: Option<String>,
     pub models: Arc<dyn ModelProvider>,
     /// Fires when its list may not be true any more.
     pub ask: Notify,
+    /// Fires when the user has removed it, or given it another key.
+    pub end: CancellationToken,
     wanted: Mutex<Wanted>,
 }
 
@@ -68,8 +72,10 @@ impl Source {
         Self {
             id: Some(id.into()),
             name: name.into(),
+            keys: None,
             models: Arc::new(Beside(models)),
             ask: Notify::new(),
+            end: CancellationToken::new(),
             wanted: Mutex::default(),
         }
     }
@@ -78,8 +84,10 @@ impl Source {
         Self {
             id: None,
             name: "GitHub Copilot".into(),
+            keys: None,
             models,
             ask: Notify::new(),
+            end: CancellationToken::new(),
             wanted: Mutex::default(),
         }
     }
@@ -131,15 +139,23 @@ impl Source {
 /// All of them.
 pub struct Sources {
     copilot: Arc<Source>,
-    others: Vec<Arc<Source>>,
+    others: RwLock<Vec<Arc<Source>>>,
+    /// Whoever adds one or removes one holds this.
+    pub changing: sync::Mutex<()>,
 }
 
 impl Sources {
     pub fn new(copilot: Arc<dyn ModelProvider>, others: Vec<Source>) -> Self {
         Self {
             copilot: Arc::new(Source::copilot(copilot)),
-            others: others.into_iter().map(Arc::new).collect(),
+            others: RwLock::new(others.into_iter().map(Arc::new).collect()),
+            changing: sync::Mutex::default(),
         }
+    }
+
+    fn others(&self) -> Vec<Arc<Source>> {
+        let others = self.others.read().unwrap_or_else(PoisonError::into_inner);
+        others.clone()
     }
 
     pub fn copilot(&self) -> &Arc<Source> {
@@ -147,39 +163,70 @@ impl Sources {
     }
 
     /// Copilot is the first one.
-    pub fn all(&self) -> impl Iterator<Item = &Arc<Source>> {
-        iter::once(&self.copilot).chain(&self.others)
+    pub fn all(&self) -> Vec<Arc<Source>> {
+        let mut all = self.others();
+        all.insert(0, self.copilot.clone());
+        all
     }
 
     /// The one that a model is from. If that isn't there any more, it's Copilot, which doesn't know this model.
     /// So whoever wants to ask something should take [`Host::provider_of`](crate::host::Host::provider_of).
-    pub fn of(&self, model: &str) -> &Arc<Source> {
-        let is_from = |it: &&Arc<Source>| it.id.as_deref() == origin(model);
-        self.others.iter().find(is_from).unwrap_or(&self.copilot)
+    pub fn of(&self, model: &str) -> Arc<Source> {
+        let is_from = |it: &Arc<Source>| it.id.as_deref() == origin(model);
+        let found = self.others().into_iter().find(is_from);
+        found.unwrap_or_else(|| self.copilot.clone())
     }
 
     pub fn has_others(&self) -> bool {
-        !self.others.is_empty()
+        !self.others().is_empty()
     }
 
     /// Without Copilot, which has none.
     pub fn ids(&self) -> Vec<String> {
-        self.others.iter().filter_map(|it| it.id.clone()).collect()
+        self.others()
+            .iter()
+            .filter_map(|it| it.id.clone())
+            .collect()
     }
 
-    /// What clients see of those beside Copilot.
-    pub fn show(&self) -> Vec<ModelSource> {
-        let others = self.others.iter().filter_map(|it| {
+    /// Takes the place of the one with the same ID, if there is one.
+    pub fn put(&self, source: Source) -> Arc<Source> {
+        let source = Arc::new(source);
+        let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
+        match others.iter_mut().find(|it| it.id == source.id) {
+            Some(old) => std::mem::replace(old, source.clone()).end.cancel(),
+            None => others.push(source.clone()),
+        }
+        source
+    }
+
+    pub fn take(&self, id: &str) {
+        let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
+        others.retain(|source| {
+            let stays = source.id.as_deref() != Some(id);
+            if !stays {
+                source.end.cancel();
+            }
+            stays
+        });
+    }
+
+    /// What clients see of those beside Copilot. `memory` has their models.
+    pub fn show(&self, memory: &Memory) -> Vec<ModelSource> {
+        let others = self.others();
+        let others = others.iter().filter_map(|it| {
+            let models = memory.models_of(it.id.as_deref()).len();
             Some(ModelSource {
                 id: it.id.clone()?,
                 name: it.name.clone(),
                 problem: it.wanted().problem.clone(),
+                models: u32::try_from(models).unwrap_or(u32::MAX),
+                keys: it.keys.clone(),
             })
         });
         others.collect()
     }
 }
-
 /// Stands for a source that nobody should ask, and only says why.
 pub struct Nobody(ModelError);
 
@@ -189,6 +236,12 @@ impl Nobody {
     pub fn without_sign_in() -> Self {
         let message = "This model is from GitHub Copilot, and you aren't signed in there.";
         Self::new(ModelErrorKind::SignInNeeded, message)
+    }
+
+    /// One that the user has added, if its key isn't of any use.
+    pub fn without_key(name: &str, problem: &str) -> Self {
+        let message = format!("{name} needs its key again: {problem}.");
+        Self::new(ModelErrorKind::NotAllowed, message)
     }
 
     /// One that isn't there any more.

@@ -18,7 +18,7 @@ use sepulkit_tests::{
     REAL_TOOLS, RETRIES, SILENCE, allocated, hosts,
     leaks::Leak,
     needs_a_folder,
-    script::{OTHER, OTHER_SOURCE, ScriptedModel},
+    script::{COMPANIES, OTHER, OTHER_SOURCE, ScriptedModel},
     tools,
 };
 use sepulkit_tools::Tools;
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
         block_the_way();
     }
     let stay_in_background = hosts::stay_in_background();
-    sepulkit_host::main_with_check(check, |place, _| {
+    sepulkit_host::main_with_check(check, |place, store, hidden| {
         stay_in_background();
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let flavour = Flavour::own();
@@ -103,6 +103,10 @@ fn main() -> ExitCode {
             models.is_other = true;
             Source::new(OTHER.0, OTHER.1, Arc::new(models))
         });
+        let companies = std::env::var(COMPANIES).map(|server| {
+            let server = Some(&*server);
+            sepulkit_host::offers(place, &store.blobs(), server)
+        });
         let own = own_folder().map_err(|error| error.to_string())?;
         let probe = own.join(format!(
             "sepulkit-test-probe{}",
@@ -113,7 +117,7 @@ fn main() -> ExitCode {
         let crash = place.folder.join("crash");
         let leak = Leak::from_env(&probe).map(Arc::new);
         models.leak.clone_from(&leak);
-        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()))?;
+        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()), hidden.clone())?;
         let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
@@ -146,6 +150,7 @@ fn main() -> ExitCode {
             look_at_clock: Duration::from_millis(100),
             models: Arc::new(models),
             sources: other.into_iter().collect(),
+            offers: companies.unwrap_or_default(),
             account: Arc::new(FakeAccount::new(log)),
             search: Arc::new(FakeSearch {
                 waiting: place.folder.join("searching"),

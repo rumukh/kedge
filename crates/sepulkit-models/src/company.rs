@@ -12,7 +12,8 @@ pub struct Company {
     pub keys: &'static str,
     /// The page that says how much credit is left.
     pub credit: &'static str,
-    pub(crate) address: &'static str,
+    /// The server that gets the key.
+    pub address: &'static str,
     /// What its keys start with.
     key: &'static str,
     /// It has no models itself, but sends each request on to somebody who has the model.

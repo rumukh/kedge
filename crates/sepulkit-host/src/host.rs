@@ -27,9 +27,10 @@ use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, StillTrusted, Welcome},
     files,
     remote::{address::PORT, pairing::own_name},
+    sources::{FindModels, FoundModels},
 };
 use sepulkit_store::Store;
-use sepulkit_tools::Ongoing;
+use sepulkit_tools::{Hidden, Ongoing};
 use tokio::{
     runtime::Handle,
     sync::{Semaphore, watch},
@@ -49,6 +50,7 @@ use crate::{
     handover::Handover,
     hub::Hub,
     imports::Imports,
+    keys::{self, Keys, Offer},
     models, network,
     notices::Notices,
     once::Once,
@@ -96,6 +98,11 @@ pub struct Host {
     pub about: About,
     pub notices: Notices,
     pub sources: Sources,
+    /// See [`Parts::offers`].
+    pub offers: Vec<Offer>,
+    pub keys: Keys,
+    /// What nobody gets to see: the keys of the user.
+    pub hidden: Hidden,
     pub search: Arc<dyn Search>,
     /// For those that read a page.
     pub pages: Semaphore,
@@ -147,6 +154,8 @@ pub struct Found {
     pub remembered: Remembered,
     pub devices: Devices,
     pub handover: Handover,
+    /// Has the keys of the user already.
+    pub hidden: Hidden,
 }
 
 impl Host {
@@ -164,9 +173,18 @@ impl Host {
             remembered,
             devices,
             handover,
+            hidden,
         } = found;
         let sessions = store.list()?.len();
         let sources = Sources::new(parts.models, parts.sources);
+        let keys = Keys::new(folder);
+        for added in remembered.get().added_sources {
+            match keys::open(&parts.offers, &keys, &added.id) {
+                Some(source) => drop(sources.put(source)),
+                // A newer version knows it.
+                None => tracing::warn!(source = added.id, "this version doesn't know this source"),
+            }
+        }
         remembered.set_sources(sources.ids());
         let memory = remembered.get();
         let imports = Imports::new(&store, folder, parts.copilot.as_deref(), &memory.models);
@@ -193,13 +211,14 @@ impl Host {
         let allows_all = allows_all.is_some_and(|said| devices.check(said.by).is_ok());
         Ok(Self {
             root: Root::new(
-                models::agent(memory.all_models(), memory.long_context()),
+                models::agent(memory.shown_models(), memory.long_context()),
                 sessions,
             ),
             about: About::new(HostState {
                 identity: identity.clone(),
                 sign_in: SignIn::Unknown,
-                sources: sources.show(),
+                sources: sources.show(&memory),
+                offers: keys::left(&parts.offers, &sources),
                 trusted_folders: show_folders(&memory.trusted_folders),
                 model: memory.next_model().as_ref().map(models::selection),
                 preparing: preparing(&sources, &memory, parts.first_use),
@@ -227,6 +246,9 @@ impl Host {
             finder: Finder::default(),
             said: Said::default(),
             sources,
+            offers: parts.offers,
+            keys,
+            hidden,
             search: parts.search,
             pages: Semaphore::new(MOST_PAGES),
             questions: Semaphore::new(MOST_QUESTIONS),
@@ -389,27 +411,62 @@ impl Host {
         long_context: Option<bool>,
     ) -> Result<ModelChoice, Fault> {
         let source = self.sources.of(&selection.id);
-        let memory = self.wait_for_models([source], |memory| {
+        let memory = self.wait_for_models([source.clone()], |memory| {
             memory.knows_source_of(&selection.id).then_some(memory)
         })?;
         let long_context = long_context.or(memory.long_context());
         let known = memory.models_of(source.id.as_deref());
-        models::choose(selection, known, long_context)
+        let choice = models::choose(selection, known, long_context)?;
+        self.note_used(&choice.model);
+        Ok(choice)
+    }
+
+    /// Also finds those that aren't in the list that clients have.
+    pub fn find_models(&self, wanted: &FindModels) -> FoundModels {
+        let memory = self.remembered.get();
+        let text = wanted.text.to_lowercase();
+        let fits = |info: &&ModelInfo| {
+            let about = format!("{} {}", info.id, info.name).to_lowercase();
+            text.split_whitespace().all(|word| about.contains(word))
+        };
+        let found: Vec<_> = memory.all_models().filter(fits).collect();
+        let most = usize::try_from(wanted.most).unwrap_or(usize::MAX);
+        let shown = found.iter().take(most);
+        let models = shown.map(|info| models::show(info, memory.long_context()));
+        FoundModels {
+            models: models.collect(),
+            more: u32::try_from(found.len().saturating_sub(most)).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// If clients haven't had this one in their list, they get it now.
+    fn note_used(&self, model: &str) {
+        let mut is_new = false;
+        let change = |memory: &mut Memory| is_new = memory.use_model(model);
+        if let Err(error) = self.remembered.change(change) {
+            tracing::warn!(%error, "couldn't remember which model was used");
+        }
+        if is_new {
+            self.show_memory();
+        }
     }
 
     /// Returns what this finds in there, if need be once one of these sources has said what it has.
-    fn wait_for_models<'a, T>(
+    fn wait_for_models<T>(
         &self,
-        sources: impl IntoIterator<Item = &'a Arc<Source>>,
+        sources: impl IntoIterator<Item = Arc<Source>>,
         find: impl Fn(Memory) -> Option<T>,
     ) -> Result<T, Fault> {
         if let Some(found) = find(self.remembered.get()) {
             return Ok(found);
         }
         let start = Instant::now();
-        let sources = sources.into_iter().map(|source| (source, source.want()));
+        let sources = sources.into_iter().map(|source| {
+            let turn = source.want();
+            (source, turn)
+        });
         let sources: Vec<_> = sources.collect();
-        let answer = |(source, turn): &(&Arc<Source>, u64)| {
+        let answer = |(source, turn): &(Arc<Source>, u64)| {
             let problem = source.answer(*turn)?;
             Some(match sources.len() {
                 1 => problem,
@@ -493,7 +550,7 @@ impl Host {
 
     /// Tells clients what the host remembers. Several things may change at once, so everyone looks
     /// at it only when nobody else is telling.
-    fn show_memory(&self) {
+    pub fn show_memory(&self) {
         self.about.change(&self.hub, |state| {
             let memory = self.remembered.get();
             state.model = memory.next_model().as_ref().map(models::selection);
@@ -502,7 +559,7 @@ impl Host {
         });
         self.root.set_agent(&self.hub, || {
             let memory = self.remembered.get();
-            models::agent(memory.all_models(), memory.long_context())
+            models::agent(memory.shown_models(), memory.long_context())
         });
     }
 
@@ -516,14 +573,20 @@ impl Host {
 
     /// Keeps the lists of models up to date. Runs as long as the host, whatever crashes in there.
     pub async fn follow_models(self: Arc<Self>) {
-        let sources = self.sources.all().cloned();
-        join_all(sources.map(|source| self.clone().follow(source))).await;
+        let sources = self.sources.all().into_iter();
+        join_all(sources.map(|source| self.clone().follow(source, false))).await;
     }
 
-    async fn follow(self: Arc<Self>, source: Arc<Source>) {
-        while let Err(crash) = tokio::spawn(self.clone().keep_current(source.clone())).await
-            && crash.is_panic()
-        {
+    /// The same for one of them, as long as it's there. Its list can be `fresh`.
+    pub async fn follow(self: Arc<Self>, source: Arc<Source>, mut is_fresh: bool) {
+        loop {
+            let following = self.clone().keep_current(source.clone(), is_fresh);
+            let following = source.end.clone().run_until_cancelled_owned(following);
+            let crashed = tokio::spawn(following).await;
+            if !crashed.is_err_and(|crash| crash.is_panic()) {
+                return;
+            }
+            is_fresh = false;
             let problem = "Something crashed. Sepulkit's log says more.";
             source.has_answered(source.is_asked(), Some(problem.into()));
             self.show_sources();
@@ -531,8 +594,14 @@ impl Host {
         }
     }
 
-    async fn keep_current(self: Arc<Self>, source: Arc<Source>) {
+    async fn keep_current(self: Arc<Self>, source: Arc<Source>, is_fresh: bool) {
         let mut retry = FIRST_RETRY;
+        if is_fresh {
+            tokio::select! {
+                () = tokio::time::sleep(MODELS_EVERY) => {}
+                () = source.ask.notified() => {}
+            }
+        }
         loop {
             let asked = source.is_asked();
             if source.is_copilot() && !self.wants_copilot() {
@@ -591,10 +660,12 @@ impl Host {
     }
 
     /// Tells clients how it goes with the lists.
-    fn show_sources(&self) {
+    pub fn show_sources(&self) {
         self.about.change(&self.hub, |state| {
-            state.preparing = preparing(&self.sources, &self.remembered.get(), self.first_use);
-            state.sources = self.sources.show();
+            let memory = self.remembered.get();
+            state.preparing = preparing(&self.sources, &memory, self.first_use);
+            state.sources = self.sources.show(&memory);
+            state.offers = keys::left(&self.offers, &self.sources);
         });
     }
 
@@ -602,14 +673,17 @@ impl Host {
         let (host, source) = (self.clone(), source.clone());
         let saved = tokio::task::spawn_blocking(move || {
             let change = |memory: &mut Memory| {
-                memory.set_models(source.id.as_deref(), models.clone());
+                // The user may have removed it in the meantime.
+                if !source.end.is_cancelled() {
+                    memory.set_models(source.id.as_deref(), models.clone());
+                }
             };
             let saved = host.remembered.change(change);
             // Clients get them, even if they couldn't be saved.
             host.root.set_agent(&host.hub, || {
                 let mut memory = host.remembered.get();
                 change(&mut memory);
-                models::agent(memory.all_models(), memory.long_context())
+                models::agent(memory.shown_models(), memory.long_context())
             });
             if source.is_copilot() {
                 host.imports.set_models(&models);
@@ -914,7 +988,8 @@ fn preparing(sources: &Sources, memory: &Memory, first_use: &str) -> Option<Stri
     if memory.all_models().next().is_some() {
         return None;
     }
-    let mut asked = sources.all().filter(|source| source.is_on_its_way());
+    let all = sources.all();
+    let mut asked = all.iter().filter(|source| source.is_on_its_way());
     asked.find_map(|source| match source.is_copilot() {
         true => wants_copilot(sources, memory).then(|| first_use.to_owned()),
         false => Some(format!("Getting the models from {}.", source.name)),

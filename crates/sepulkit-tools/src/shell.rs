@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, CALL_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
+    AGENT_MARK, AutomationCall, CALL_MARK, Hidden, IMAGES_MARK, KnownAutomations, SERVER_MARK,
     SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check,
     checks::{self, About, Run, Seen},
     failure,
@@ -129,6 +129,25 @@ struct State {
     variables: BTreeMap<String, Option<String>>,
     /// Whether the agent has heard that its commands run in the other PowerShell, and not yet that this is over.
     knows_other: bool,
+}
+
+impl State {
+    /// The state is saved, so no key of the user should be in there. Returns what the agent has to know about that.
+    fn forget_keys(&mut self, output: &Output) -> String {
+        let has_key = |value: &Option<String>| value.as_ref().is_some_and(|it| output.hides(it));
+        let gone = self.variables.extract_if(.., |_, value| has_key(value));
+        let gone: Vec<_> = gone.map(|(name, _)| format!("`{name}`")).collect();
+        match &gone[..] {
+            [] => String::new(),
+            [name] => {
+                format!("{name} has a key of the user, so the next command doesn't get it.\n")
+            }
+            names => format!(
+                "These have keys of the user, so the next command doesn't get them: {}\n",
+                names.join(", ")
+            ),
+        }
+    }
 }
 
 struct Command<'a> {
@@ -243,9 +262,13 @@ impl Shell {
         own_programs: OwnPrograms,
         own_settings: Arc<CurrentSettings>,
         keeping: Arc<Keeping>,
+        hidden: Hidden,
     ) -> Result<Self, String> {
         let interpreter = Interpreter::find(variables(&own_programs))?;
-        Ok(Self::with(interpreter, own_programs, own_settings, keeping))
+        Ok(Self {
+            ongoing: Ongoing::new(hidden),
+            ..Self::with(interpreter, own_programs, own_settings, keeping)
+        })
     }
 
     fn with(
@@ -436,7 +459,11 @@ impl Tool for Shell {
             call.session,
             call.command.clone(),
             call.limit,
-            Output::new(file, Arc::clone(&context.live_output)),
+            Output::new(
+                file,
+                Arc::clone(&context.live_output),
+                self.ongoing.hidden(),
+            ),
             self.own_programs.folders(),
             self.ongoing.folder_of(context.execution),
         );
@@ -979,6 +1006,7 @@ impl Call {
             }
             state.variables.extend(changes.variables);
         }
+        notes += &state.forget_keys(&command.output());
         notes += ran.about_shell.unwrap_or_default();
         let meaning = ran.meaning(&self.command, &collected.text);
         let inside = ran.inside(meaning, took, &collected, command);

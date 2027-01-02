@@ -58,6 +58,9 @@ use sepulkit_link::{
     frugal::Frugal,
     pipe::{self, LONGEST_REQUEST, Lines, Moment, Stream, Traffic},
     remote::key::DeviceId,
+    sources::{
+        ADD_SOURCE, AddSource, FIND_MODELS, FindModels, NameSource, REMOVE_SOURCE, TRY_SOURCE,
+    },
     versions::{self, ChangeVersion, DecideChange, UpdateSepulkit, WindowWorks},
     web::{OPEN_PAGE, OpenPage, SEARCH_WEB, SearchWeb},
     when,
@@ -1015,6 +1018,36 @@ impl Client {
                         reply.send(done);
                     });
                 }
+            }
+            ADD_SOURCE => {
+                // An error could have a part of what's in there.
+                let params: AddSource = rpc::params(params)
+                    .map_err(|_| Fault::invalid("This needs a source and a key."))?;
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(host.add_source(&params.source, &params.key, by).await);
+                    });
+                }
+            }
+            REMOVE_SOURCE => {
+                let params: NameSource = rpc::params(params)?;
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(host.remove_source(&params.source, by).await);
+                    });
+                }
+            }
+            TRY_SOURCE => {
+                let params: NameSource = rpc::params(params)?;
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(host.try_source(&params.source, by).await);
+                    });
+                }
+            }
+            FIND_MODELS => {
+                let params: FindModels = rpc::params(params)?;
+                answer_later(&self.host, reply, move || Ok(host.find_models(&params)));
             }
             extension::TRUST_FOLDER => {
                 let params: TrustFolder = rpc::params(params)?;

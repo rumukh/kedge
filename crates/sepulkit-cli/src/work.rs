@@ -1443,6 +1443,8 @@ mod tests {
             id: id.into(),
             name: id.into(),
             problem: None,
+            models: 0,
+            keys: None,
         };
         let sources = [source("one"), source("two")];
         let own = ["claude-opus", "gpt", "gpt-luna"].map(model);

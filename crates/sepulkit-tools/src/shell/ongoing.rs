@@ -42,7 +42,7 @@ use super::{
     output::{self, Collected, Output, RECENT},
 };
 use crate::{
-    checks,
+    Hidden, checks,
     process::{Call, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
 };
 
@@ -88,6 +88,8 @@ struct All {
     first_look: AtomicU64,
     /// Where commands can have folders of their own.
     folders: OnceLock<PathBuf>,
+    /// What nobody should see in their output.
+    hidden: Hidden,
 }
 
 impl Default for All {
@@ -100,6 +102,7 @@ impl Default for All {
             over: Mutex::default(),
             first_look: AtomicU64::new(FIRST_LOOK.as_millis() as u64),
             folders: OnceLock::new(),
+            hidden: Hidden::default(),
         }
     }
 }
@@ -130,6 +133,17 @@ pub struct Look {
 }
 
 impl Ongoing {
+    /// Nobody sees what's hidden, also in the output of commands that come from [another host](Self::take).
+    pub fn new(hidden: Hidden) -> Self {
+        let mut all = All::default();
+        all.hidden = hidden;
+        Self(Arc::new(all))
+    }
+
+    pub(super) fn hidden(&self) -> &Hidden {
+        &self.0.hidden
+    }
+
     fn all(&self) -> MutexGuard<'_, BTreeMap<ExecutionId, Arc<Watched>>> {
         let all = self.0.commands.lock();
         all.unwrap_or_else(PoisonError::into_inner)
@@ -333,7 +347,8 @@ impl Ongoing {
     /// Finds out whether this host can look after a command that another one [holds](Self::hold).
     pub fn take(&self, package: &[u8], things: Vec<Thing>) -> Result<Offered, String> {
         let package = serde_json::from_slice(package).map_err(|error| error.to_string())?;
-        let (command, program) = Watched::unpack(package).map_err(|error| error.to_string())?;
+        let (command, program) =
+            Watched::unpack(package, self.hidden()).map_err(|error| error.to_string())?;
         let paused = Paused::unpack(program, things).map_err(|error| error.to_string())?;
         Ok(Offered {
             ongoing: self.clone(),
@@ -620,7 +635,7 @@ impl Watched {
         }
     }
 
-    fn unpack(package: Package) -> io::Result<(Self, Packed)> {
+    fn unpack(package: Package, hidden: &Hidden) -> io::Result<(Self, Packed)> {
         let Package {
             call,
             session,
@@ -637,7 +652,7 @@ impl Watched {
             is_server,
         } = package;
         let now = Instant::now();
-        let output = Output::unpack(output);
+        let output = Output::unpack(output, hidden);
         let command = Self {
             since: now.checked_sub(age).unwrap_or(now),
             phase: Mutex::new(Phase::LetGo),
@@ -883,7 +898,11 @@ mod tests {
     async fn a_server_that_starts_gets_more_time() {
         let folder = tempfile::tempdir().unwrap();
         let starting = folder.path().join(STARTING);
-        let output = Output::new(folder.path().join("1.txt"), Arc::new(|_| {}));
+        let output = Output::new(
+            folder.path().join("1.txt"),
+            Arc::new(|_| {}),
+            &Hidden::default(),
+        );
         let command = Watched::new(
             ExecutionId::new(),
             SessionId::new(),
@@ -978,7 +997,7 @@ mod tests {
             "remembered": { "looks": 3 },
         });
         let package = serde_json::from_value(first.clone()).unwrap();
-        let (command, program) = Watched::unpack(package).unwrap();
+        let (command, program) = Watched::unpack(package, &Hidden::default()).unwrap();
         let about = |time: Duration| time.as_secs() / 60;
         assert_eq!(
             (command.text(), command.was_let_go()),

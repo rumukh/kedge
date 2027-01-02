@@ -41,6 +41,7 @@
 //! | Everything in [`changes`](crate::changes) | What a turn has changed, and what was checked since then. AHP's changesets only know files |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
+//! | Everything in [`sources`](crate::sources) | Models from somebody else, for whoever has a key there |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
 //! | Everything in [`web`](crate::web) | Looking something up on the web. Only the host has the sign-in for the search |
 
@@ -63,6 +64,7 @@ use crate::{
     extensions::Question,
     files,
     remote::address::Address,
+    sources::SourceOffer,
     versions::{ChangeEnd, RunningVersion, VersionChange},
 };
 
@@ -718,6 +720,10 @@ pub struct HostState {
     /// signed in. Missing if there isn't, or if the host is from before that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<ModelSource>,
+    /// Who else has models for whoever has a key there, without those that are among the sources. See
+    /// [`ADD_SOURCE`](crate::sources::ADD_SOURCE).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<SourceOffer>,
     /// The agent works in these and everything below them without asking, except for commands
     /// that can't be undone.
     pub trusted_folders: Vec<String>,
@@ -793,6 +799,13 @@ pub struct ModelSource {
     /// are still in the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// How many models it has. The list that every client gets may have fewer, see
+    /// [`FIND_MODELS`](crate::sources::FIND_MODELS).
+    #[serde(default)]
+    pub models: u32,
+    /// The page where the user gets another key, and can say how much it may cost at most. Missing if it has no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
 }
 
 /// Whether the host can use the models of GitHub Copilot.
@@ -1790,6 +1803,14 @@ mod tests {
                 id: "anthropic".into(),
                 name: "Anthropic".into(),
                 problem: Some("It's closed.".into()),
+                models: 9,
+                keys: Some("https://example.com/keys".into()),
+            }],
+            offers: vec![SourceOffer {
+                id: "openrouter".into(),
+                name: "OpenRouter".into(),
+                about: "Nearly all models".into(),
+                keys: "https://example.com/more-keys".into(),
             }],
             trusted_folders: vec!["/work".into()],
             model: None,

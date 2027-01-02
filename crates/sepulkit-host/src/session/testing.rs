@@ -17,7 +17,7 @@ use sepulkit_core::{
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::web;
 use sepulkit_store::{NewSession, Store};
-use sepulkit_tools::Tools;
+use sepulkit_tools::{Hidden, Tools};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
@@ -65,10 +65,12 @@ impl Testing {
             remembered,
             devices: Devices::open(folder, work.handle().clone(), stop.clone()).unwrap(),
             handover: Handover::new(folder, folder, None, PATIENCE),
+            hidden: Hidden::default(),
         };
         let parts = Parts {
             models: Arc::new(Nothing),
             sources: Vec::new(),
+            offers: Vec::new(),
             account: Arc::new(Nothing),
             search: Arc::new(Nothing),
             first_use: "",

@@ -19,12 +19,12 @@ use super::{
         within, written_file,
     },
     network::{self, Loaded},
-    places::{Harm, Places},
+    places::{Harm, Places, fits},
     powershell,
     programs::{self, Container, Script, find_option, is_option},
     rules::{self, Around},
 };
-use crate::trust;
+use crate::{paths, trust};
 
 /// What Windows has in front of paths that may be long.
 const LONG: &str = "//?/";
@@ -1596,6 +1596,7 @@ impl<'a> Walker<'a> {
         if !is_file || !self.is_own_setting(&program) {
             self.look_for_own_settings(&name, &line)?;
         }
+        self.look_for_keys(&name, &line)?;
         self.unpack(&name, &line, input);
         // The old PowerShell shows that, and the real `wget` puts it into a file.
         let is_shown = name == "wget" && self.state.language == Language::PowerShell;
@@ -2314,6 +2315,41 @@ impl<'a> Walker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Asks if a program gets a file with keys of the user, also if it only reads it.
+    fn look_for_keys(&self, name: &str, arguments: &[String]) -> Asks {
+        let is_elsewhere = self.state.is_remote || self.state.is_contained;
+        let may_have_one = |argument: &String| {
+            let value = argument.split_once(['=', ':']).map(|(_, value)| value);
+            let mut paths = [Some(&**argument), value].into_iter().flatten();
+            // `curl -d @path`
+            paths.any(|path| self.has_key(path.trim_start_matches('@')))
+        };
+        match !is_elsewhere && !programs::only_names(name) && arguments.iter().any(may_have_one) {
+            true => Err(trust::KEYS.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether this is a path to such a file, or code with one in it.
+    fn has_key(&self, text: &str) -> bool {
+        let (folder, last) = text.rsplit_once(['/', '\\']).unwrap_or((".", text));
+        let mut keys = self.situation.own_settings.keys().iter();
+        keys.any(|key| {
+            let (Some(own), Some(name)) = (key.parent(), key.file_name()) else {
+                return false;
+            };
+            let name = name.to_string_lossy();
+            if fits(last, &name) {
+                let folder = self.absolute(folder);
+                let folder = self.places.look(Path::new(&folder)).path;
+                return paths::is_in(&folder, own) && paths::is_in(own, &folder);
+            }
+            let own = own.file_name().unwrap_or_default().to_string_lossy();
+            let text = text.replace('\\', "/").replace("//", "/");
+            text.contains(&format!("{own}/{name}"))
+        })
     }
 
     fn is_there(&self, path: &str) -> bool {

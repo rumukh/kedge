@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     Count, arguments, blocking, call_check, failure, files, is_unclear, media, paths,
     text::Encoding,
-    trust::{MOVED_AWAY, away},
+    trust::{CurrentSettings, KEYS, MOVED_AWAY, MOVED_TO_KEYS, OwnSettings, away},
 };
 
 /// How much text a model gets at once, in bytes. That's a long source file, and about 12,000
@@ -41,6 +41,7 @@ const LARGEST_COUNTED: u64 = 1 << 30;
 
 pub struct Read {
     spec: ToolSpec,
+    own_settings: Arc<CurrentSettings>,
 }
 
 #[derive(Deserialize)]
@@ -52,8 +53,9 @@ struct Arguments {
 }
 
 impl Read {
-    pub fn new() -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
         Self {
+            own_settings,
             spec: ToolSpec {
                 name: "read".into(),
                 description: format!(
@@ -95,12 +97,13 @@ impl Tool for Read {
         let Arguments { path, .. } = arguments(arguments_)?;
         let path = paths::absolute(&place.folder, &path);
         let title = format!("Read {}", paths::short(&path, &place.folder));
-        let why_ask = why_ask(&path, place);
+        let why_ask = why_ask(&path, place, &self.own_settings.get());
         Ok(call_check(&title, true, why_ask.as_deref()))
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
         let cancel = context.cancel.clone();
+        let own_settings = self.own_settings.get();
         blocking(&cancel, move |_| {
             let arguments: Arguments = arguments(&arguments_)?;
             let place = &context.place;
@@ -110,8 +113,12 @@ impl Tool for Read {
                 Ok(whole) if is_unclear => whole.display().to_string(),
                 _ => paths::short(&path, &place.folder).to_string(),
             };
-            if context.approved.is_none() && why_ask(&path, place).is_some() {
-                return Err(format!("{name}: {MOVED_AWAY}"));
+            if context.approved.is_none() && why_ask(&path, place, &own_settings).is_some() {
+                let moved = match own_settings.has_key(&path) {
+                    true => MOVED_TO_KEYS,
+                    false => MOVED_AWAY,
+                };
+                return Err(format!("{name}: {moved}"));
             }
             let opened = files::open(&path).map_err(|problem| {
                 let is_missing = problem.kind() == io::ErrorKind::NotFound;
@@ -134,11 +141,14 @@ impl Tool for Read {
 
 /// Reading changes nothing. But in a repository from the internet, a file or a text could make an
 /// agent look at a path that leads to the server of a stranger, and Windows would sign in there.
-fn why_ask(path: &Path, place: &Workplace) -> Option<String> {
-    if place.trusted {
-        return None;
+///
+/// What's in the files with keys would go to whoever has the model.
+fn why_ask(path: &Path, place: &Workplace, own_settings: &OwnSettings) -> Option<String> {
+    match paths::away_from(&place.folder, path) {
+        Some(_) if place.trusted => None,
+        Some(name) => Some(away(&name, false)),
+        None => own_settings.has_key(path).then(|| KEYS.into()),
     }
-    paths::away_from(&place.folder, path).map(|name| away(&name, false))
 }
 
 /// What else to say if there's nothing at a path: where the file is, if it's in a place that an agent mixes
@@ -163,7 +173,8 @@ fn close_by(path: &str, place: &Workplace) -> Option<String> {
     }
     let others = others.iter().filter_map(|it| std::path::absolute(it).ok());
     // Nobody looks at another computer only for this.
-    let is_there = |it: &PathBuf| why_ask(it, place).is_none() && it.is_file();
+    let is_near = |it: &PathBuf| place.trusted || paths::away_from(&place.folder, it).is_none();
+    let is_there = |it: &PathBuf| is_near(it) && it.is_file();
     let others: BTreeSet<_> = others.filter(is_there).collect();
     let others: Vec<_> = others
         .iter()
@@ -397,12 +408,48 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::testing::{Session, text};
+    use crate::testing::{Session, link_folder, text};
 
     async fn read(session: &mut Session, arguments: Value) -> String {
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         text(&outcome)
+    }
+
+    /// What's in there would go to whoever has the model.
+    #[tokio::test]
+    async fn keys_are_only_read_if_the_user_agrees() {
+        let mut session = Session::new();
+        let own = session.scratch().join("own");
+        fs::create_dir(&own).unwrap();
+        let keys = own.join("source-keys.json");
+        fs::write(&keys, "a key").unwrap();
+        fs::write(own.join("settings.json"), "a setting").unwrap();
+        let settings = Arc::new(CurrentSettings::new(vec![own.clone()]));
+        settings.set_keys(vec![keys.clone()]);
+        // It stays so when the list of own settings changes.
+        settings.replace(vec![own.clone()]);
+        let tool = Read::new(settings);
+        let link = session.folder().join("link");
+        link_folder(&own, &link);
+        for path in [keys, link.join("source-keys.json")] {
+            let arguments = json!({ "path": path });
+            let question = tool.check(&arguments, &session.place(&tool)).unwrap();
+            assert_eq!(question.needs_approval.as_deref(), Some(KEYS));
+            // It may lead there only since then.
+            let outcome = session.call(&tool, arguments).await;
+            assert!(outcome.is_error);
+            assert!(
+                text(&outcome).ends_with(MOVED_TO_KEYS),
+                "{}",
+                text(&outcome)
+            );
+        }
+        let arguments = json!({ "path": own.join("settings.json") });
+        let question = tool.check(&arguments, &session.place(&tool)).unwrap();
+        assert_eq!(question.needs_approval, None);
+        let outcome = session.call(&tool, arguments).await;
+        assert_eq!(text(&outcome), "a setting");
     }
 
     /// A repository from the internet could make an agent read from the server of a stranger, and
@@ -411,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn a_stranger_never_gets_a_sign_in_without_a_question() {
         let session = Session::new();
-        let tool = Read::new();
+        let tool = Read::new(Arc::default());
         let away = json!({ "path": r"\\sepulkit.invalid\share\a.txt" });
         let ask = |arguments: &Value, place: &Workplace| {
             let check = tool.check(arguments, place).unwrap();
@@ -499,7 +546,7 @@ mod tests {
         }
 
         let arguments = json!({ "path": "a", "offset": 60_001 });
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         assert_eq!(text(&outcome), "a: the file has only 60000 lines");
     }
 
@@ -543,7 +590,9 @@ mod tests {
             .unwrap();
         // The content decides, not the name.
         fs::write(session.folder().join("a.txt"), &png).unwrap();
-        let outcome = session.call(&Read::new(), json!({ "path": "a.txt" })).await;
+        let outcome = session
+            .call(&Read::new(Arc::default()), json!({ "path": "a.txt" }))
+            .await;
         let [Part::Text(note), Part::Image { blob, media_type }] = &*outcome.parts else {
             panic!("{outcome:?}");
         };
@@ -560,7 +609,7 @@ mod tests {
         let recording = include_bytes!("../tests/recordings/vorbis.ogg");
         fs::write(session.folder().join("bell.dat"), recording).unwrap();
         let arguments = json!({ "path": "bell.dat" });
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         let [
             Part::Text(note),
             Part::File {
@@ -581,7 +630,7 @@ mod tests {
         large.resize(20_000_001, 0);
         fs::write(session.folder().join("large.wav"), large).unwrap();
         let outcome = session
-            .call(&Read::new(), json!({ "path": "large.wav" }))
+            .call(&Read::new(Arc::default()), json!({ "path": "large.wav" }))
             .await;
         let problem = "large.wav: this recording is too large: 20 MB. At most 20 MB fit";
         assert!(text(&outcome).starts_with(problem), "{}", text(&outcome));
@@ -605,14 +654,16 @@ mod tests {
                 ("/dev/zero", "isn't an ordinary file")
             },
         ] {
-            let outcome = session.call(&Read::new(), json!({ "path": path })).await;
+            let outcome = session
+                .call(&Read::new(Arc::default()), json!({ "path": path }))
+                .await;
             let text = text(&outcome).replace('\\', "/");
             assert!(
                 outcome.is_error && text.contains(expected),
                 "{path}: {text}"
             );
         }
-        let place = session.place(&Read::new());
+        let place = session.place(&Read::new(Arc::default()));
         for (arguments, expected) in [
             (json!({}), "missing field `path`"),
             (json!({ "path": "a", "lines": 3 }), "unknown field `lines`"),
@@ -622,7 +673,9 @@ mod tests {
                 "must be a whole number",
             ),
         ] {
-            let problem = Read::new().check(&arguments, &place).unwrap_err();
+            let problem = Read::new(Arc::default())
+                .check(&arguments, &place)
+                .unwrap_err();
             assert!(problem.contains(expected), "{problem}");
         }
     }

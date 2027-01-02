@@ -37,6 +37,8 @@ pub const LATER: &str = "makes this computer do something by itself later, where
 // knows that from a variable.
 const RIGHTS: &str = "lets agents do more without asking";
 const ACCOUNT: &str = "changes the account that all agents use";
+const SOURCES: &str =
+    "changes whose models agents use, and with that who reads along and what it costs";
 const SESSIONS: &str = "deletes sessions with everything in them";
 const DEVICES: &str = "changes which other devices can use the agents";
 const COSTS: &str = "changes what Sepulkit does by itself, and that can cost you something";
@@ -777,6 +779,15 @@ const GROUPS: &[Group] = &[
         is_remote: false,
         is_guess: false,
         rules: &[("sepulkit", "sign-in | sign-out")],
+    },
+    Group {
+        does: SOURCES,
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("sepulkit", "source add | source remove | source rm"),
+            ("sepulkit", "sources add | sources remove | sources rm"),
+        ],
     },
     Group {
         does: DEVICES,

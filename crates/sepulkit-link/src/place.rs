@@ -31,6 +31,9 @@ pub const VERSIONS: &str = "versions";
 /// On Windows, the host of the version that runs has a second name in there.
 pub const HOST_FOLDER: &str = "host";
 
+/// What models cost at companies that don't say it themselves, as of today.
+pub const PRICES: &str = "prices.json";
+
 /// What agents have thrown away.
 const SAVED: &str = "saved";
 
@@ -53,7 +56,7 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 15] = [
+pub const PROGRAMS: [Own; 16] = [
     Own::Folder("bin"),
     Own::Folder(CHANGES),
     Own::Folder("copilot/runtime"),
@@ -65,6 +68,7 @@ pub const PROGRAMS: [Own; 15] = [
     Own::File(LOCK),
     Own::Folder("logs"),
     Own::Folder("playwright"),
+    Own::Content(PRICES),
     Own::File("room"),
     Own::File(SERVICE),
     Own::Folder("temp"),
@@ -72,7 +76,7 @@ pub const PROGRAMS: [Own; 15] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 24] = [
+pub const DATA: [Own; 25] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
@@ -95,6 +99,7 @@ pub const DATA: [Own; 24] = [
     Own::Folder("sessions"),
     Own::Content(SETTINGS),
     Own::Folder("sign-ins"),
+    Own::Content("source-keys.json"),
     Own::Folder("unfinished"),
     Own::Content("websocket-key"),
 ];
