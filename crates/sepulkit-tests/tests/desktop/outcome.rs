@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::{
     driver::{Driver, Part, play as play_with},
-    rig::Rig,
-    tests::{project, send, start},
+    rig::{Rig, wait_until},
+    tests::{hold, project, release, send, start, until_told},
 };
 
 const LINE: [&str; 3] = ["1 file changed", "+1 −1", "rustfmt --check main.rs passed"];
@@ -41,7 +41,13 @@ pub fn what_an_agent_has_changed_can_be_taken_back() {
     fs::write(rig.project().join("notes.txt"), "Mine\n").unwrap();
     rig.commit_project();
     rig.start_host_with(&[(REAL_TOOLS, "1")]);
-    Part::start(&rig, "outcome/back").finish();
+    let part = Part::start(&rig, "outcome/back");
+    wait_until("both edits", || rig.project().join("more.rs").exists());
+    // Nobody can say what a command has changed if nobody has looked before it. Whoever asks gets the answer after a look.
+    let asked = rig.sepulkit(&["changes", "last"]).output().unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    rig.tell("looked");
+    part.finish();
 }
 
 pub fn play(part: &str) {
@@ -80,14 +86,16 @@ async fn take_back(app: &mut Driver) {
             "write",
             json!({ "path": "more.rs", "content": "fn more() {}\n" }),
         ),
-        // Somebody has to look at the files before that. With a real model, there's always enough time.
         Step {
-            pause: 2_000,
+            held: Some("look".into()),
             ..call("shell", json!({ "command": "echo Its >> notes.txt" }))
         },
         say("Done."),
     ];
+    hold("look");
     send(app, "Rename both", &steps).await;
+    until_told(app, "looked").await;
+    release("look");
     let line = until_line(app, &["3 files changed"]).await;
     app.click_label(&line);
     let main = until_line(app, &["main.rs +2 −2"]).await;
