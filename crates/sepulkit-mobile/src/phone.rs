@@ -152,6 +152,9 @@ impl Phone {
             ears: Vec::new(),
             talks: Vec::new(),
             is_visible: false,
+            is_in_front: false,
+            rows: Vec::new(),
+            at: None,
             leaves: None,
             touched: None,
             listens: false,
@@ -247,6 +250,11 @@ struct Core {
     /// The ones that were open lately. The last one comes first.
     talks: Vec<Talk>,
     is_visible: bool,
+    is_in_front: bool,
+    /// The list on the screen says that these need somebody.
+    rows: Vec<SessionKey>,
+    /// This conversation is on the screen. The ones before it can still be open.
+    at: Option<SessionKey>,
     /// Whoever has left the app a moment ago may be back until then.
     leaves: Option<Instant>,
     /// When somebody has touched the phone for the last time.
@@ -470,6 +478,11 @@ impl Core {
     fn obey(&mut self, order: Order) {
         match order {
             Order::Look { is_visible } => self.look(is_visible),
+            Order::Front { is_in_front } => self.come_to_front(is_in_front),
+            Order::At { rows, session } => {
+                (self.rows, self.at) = (rows, session);
+                self.has_seen();
+            }
             Order::Touched => self.touch(),
             Order::Listen { always } => self.listens = always,
             Order::Check => self.check(),
@@ -679,7 +692,11 @@ impl Core {
                 name,
             } => self.attach_file(session, file, name),
             Order::Detach { session, id } => self.detach(&session, &id),
-            Order::Write { session, text } => self.write(&session, &text),
+            Order::Write { session, text } => {
+                // The keyboard is another window, so Android doesn't say that they've touched the phone.
+                self.touch();
+                self.write(&session, &text);
+            }
             Order::MoveDraft { from, to } => self.move_draft(&from, &to),
             Order::Send {
                 session,
@@ -916,6 +933,7 @@ impl Core {
             self.tell_seen(id);
             self.deliver_all(id);
             self.follow_automations(id);
+            self.has_seen();
         }
     }
 
@@ -969,7 +987,7 @@ impl Core {
                     self.tell_scopes(id);
                     self.note_talks(id);
                     self.settle(id);
-                    self.mark_open_as_read();
+                    self.has_seen();
                 }
                 // The device says that in another way, see `ears`.
                 News::Moment(..) => {}
@@ -1085,9 +1103,6 @@ impl Core {
             self.remember(&session);
         }
         self.has_seen();
-        if self.put_away(&session) {
-            self.tell(Show::NoticeOver { session });
-        }
         self.tidy_up();
     }
 
@@ -1159,7 +1174,7 @@ impl Core {
                 false => Trouble::NotShown(problem.to_string()),
             });
             talk.about.note();
-            core.mark_open_as_read();
+            core.has_seen();
         });
     }
 
@@ -1185,7 +1200,7 @@ impl Core {
             talk.about.note();
         }
         self.settle(id);
-        self.mark_open_as_read();
+        self.has_seen();
     }
 
     /// Lets go of conversations that nobody has looked at for a while.

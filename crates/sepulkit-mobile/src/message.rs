@@ -20,8 +20,18 @@ use crate::rows::Row;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Order {
-    /// Somebody looks at the app now, or doesn't any more.
+    /// The app is on the screen now, or isn't any more. This is about its connections.
     Look { is_visible: bool },
+    /// Somebody has the app in front of them now, or doesn't any more. This is about what they've seen.
+    /// [`Order::Look`] can't say that: it comes late when they leave, and if something else ends while the phone
+    /// sleeps, Android starts the app for a moment.
+    Front { is_in_front: bool },
+    /// What's on the screen of the app, or will be there in a moment: `rows` of the list which say that these
+    /// sessions need somebody, or what's new in a conversation. In the settings or in a panel, it's neither.
+    At {
+        rows: Vec<SessionKey>,
+        session: Option<SessionKey>,
+    },
     /// Somebody has touched the phone, so they're still there. Once every few seconds is enough.
     Touched,
     /// Whether the user wants to hear from their agents while the app is closed. Without this, they

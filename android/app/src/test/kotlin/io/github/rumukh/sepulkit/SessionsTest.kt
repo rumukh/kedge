@@ -1,10 +1,14 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -15,7 +19,9 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.ui.SessionsScreen
@@ -62,6 +68,38 @@ class SessionsTest {
         assertEquals(listOf(row.key.session, all.first()), opened.map { it.session })
         compose.onNodeWithContentDescription("Hide the others").performClick()
         compose.runOnIdle { assertEquals(emptyList<String>(), openRuns()) }
+    }
+
+    /** The phone has to ring for everything else. */
+    @Test
+    fun `somebody has only seen what the rows on the screen say`() {
+        val example = phone.sessions!!.sessions.last().copy(runs = null, below = null)
+        fun row(name: String, state: State, section: Section) =
+            example.copy(key = example.key.copy(session = name), state = state, section = section)
+        val asks = row("asks", State.Asks, Section.NeedsYou)
+        val works = row("works", State.Works, Section.Working)
+        val quiet = List(40) { row("quiet $it", State.Quiet, Section.Rest) }
+        // One of those below it is new, and the other one has a row of its own at the top.
+        val above = row("above", State.Quiet, Section.Rest).copy(below = Below(listOf("new", "asks"), State.New))
+        phone.take(Show.List(Sessions(listOf(asks, works) + quiet + above)))
+        var seen = emptyList<SessionKey>()
+        var toTop by mutableStateOf(false)
+        compose.setContent {
+            Theme { SessionsScreen(phone, {}, {}, {}, {}, {}, { seen = it }, toTop, { toTop = false }) }
+        }
+        val check = { expected: String ->
+            compose.mainClock.advanceTimeBy(1_000)
+            compose.runOnIdle { assertEquals(listOf(expected), seen.map { it.session }) }
+        }
+        check("asks")
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(45)
+        check("new")
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        compose.onNodeWithText("Find a session").performTextInput("quiet")
+        // They come from a notification.
+        compose.runOnIdle { toTop = true }
+        check("asks")
+        compose.onNodeWithText("Find a session").assertExists()
     }
 
     @Test

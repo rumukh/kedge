@@ -10,6 +10,7 @@ use sepulkit_link::attention::{Attention, MOST_NEEDS, Need, NeedKind};
 use sepulkit_transcript::{
     markdown::{Markdown, Marker},
     safe,
+    want::Want,
 };
 use serde::{Deserialize, Serialize};
 
@@ -134,14 +135,26 @@ impl Heard {
         self.sessions.remove(session);
     }
 
-    /// The user knows this one, so it needs no notification.
-    pub fn know(&mut self, need: &Need) {
+    /// The user's answer is there, and the device only says a bit later that it doesn't need them for this any
+    /// more. If the answer has taken long, it may already need them for something else. Returns whether there was
+    /// a notification.
+    pub fn settle(&mut self, session: &str, answer: &Want, attention: &Attention) -> bool {
+        let is_over = |need: &&Need| match answer {
+            Want::Approve { call, .. } | Want::Deny { call, .. } => need.id == *call,
+            // The device says yes to all others itself.
+            Want::ApproveAll { .. } => need.kind == NeedKind::Asks,
+            _ => false,
+        };
+        let mut needs = attention.needs.iter();
+        let need = needs.find(|need| need.session == session).filter(is_over);
+        let Some(need) = need else { return false };
         let known = Known {
             id: need.id.clone(),
             at: need.at.clone(),
             is_shown: false,
         };
-        self.sessions.insert(need.session.clone(), known);
+        let before = self.sessions.insert(need.session.clone(), known);
+        before.is_some_and(|known| known.is_shown)
     }
 
     /// The sessions with a notification.
@@ -281,6 +294,29 @@ mod tests {
         heard.forget("a");
         assert_eq!(see(&mut heard, &asks, |_| Eyes::Answered), "");
         assert_eq!(hear(&mut heard, &asks), "a!");
+    }
+
+    #[test]
+    fn an_answer_is_only_about_its_own_question() {
+        let mut heard = Heard::default();
+        hear(&mut heard, &all(&[]));
+        let asks = |id| all(&[need("a", NeedKind::Asks, id)]);
+        let (turn, call) = (String::from("turn"), String::from("1"));
+        assert_eq!(hear(&mut heard, &asks("1")), "a!");
+        heard.forget("a");
+        let yes = Want::Approve {
+            turn: turn.clone(),
+            call: call.clone(),
+        };
+        assert!(!heard.settle("a", &yes, &asks("2")));
+        assert_eq!(hear(&mut heard, &asks("2")), "a!");
+
+        assert_eq!(hear(&mut heard, &asks("1")), "a!");
+        assert!(heard.settle("a", &yes, &asks("1")));
+        assert_eq!(hear(&mut heard, &asks("1")), "");
+        let yes_to_all = Want::ApproveAll { turn, call };
+        assert!(!heard.settle("a", &yes_to_all, &asks("3")));
+        assert_eq!(hear(&mut heard, &asks("3")), "");
     }
 
     #[test]
