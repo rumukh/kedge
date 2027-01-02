@@ -215,12 +215,11 @@ impl<'a> Line<'a> {
 
     /// Those that this row is there for. What's below it and stands alone has another one.
     fn members(&self, desks: &[&Desk]) -> impl Iterator<Item = &'a Entry> {
-        let all = self.families.iter().flat_map(|family| {
+        self.families.iter().flat_map(|family| {
             let below = family.all().skip(1);
             let below = below.filter(|entry| !stands_alone(entry, desks));
             [family.top()].into_iter().chain(below)
-        });
-        all
+        })
     }
 
     /// Its part of the list, and its place in there. The latest comes first.
